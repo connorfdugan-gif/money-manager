@@ -59,14 +59,16 @@
     background:var(--bg); color:var(--ink);
     font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   }
-  #app{max-width:480px; margin:0 auto; min-height:100dvh; display:flex; flex-direction:column}
-  main{flex:1; padding:16px 16px 84px}
+  body{overflow:hidden}
+  #app{max-width:480px; margin:0 auto; height:100dvh; display:flex; flex-direction:column}
+  main{flex:1; overflow-y:auto; overflow-x:hidden; -webkit-overflow-scrolling:touch; padding:16px}
 
   .label{font-size:11px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:var(--muted)}
   .money{font-variant-numeric:tabular-nums}
   .card{background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:14px 16px; box-shadow:var(--shadow)}
   .stack{display:flex; flex-direction:column; gap:12px}
   .row{display:flex; align-items:center; gap:10px}
+  .row>*{min-width:0}
   .grow{flex:1}
 
   .hero{text-align:center; padding:22px 16px}
@@ -88,10 +90,11 @@
 
   input,select,textarea{
     font:inherit; color:var(--ink); background:var(--bg); border:1px solid var(--line);
-    border-radius:10px; padding:9px 12px; width:100%;
+    border-radius:10px; padding:9px 12px; width:100%; min-width:0;
   }
+  input[type="date"]{-webkit-appearance:none; appearance:none; min-height:41px}
   textarea{resize:vertical}
-  .field{display:flex; flex-direction:column; gap:4px}
+  .field{display:flex; flex-direction:column; gap:4px; min-width:0}
 
   .seg{display:grid; grid-template-columns:repeat(4,1fr); gap:4px; background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:3px}
   .seg button{border:none; background:transparent; border-radius:8px; padding:7px 2px; font-size:13px; color:var(--muted)}
@@ -126,9 +129,8 @@
   .legend i{display:inline-block; width:9px; height:9px; border-radius:3px; margin-right:5px; vertical-align:-.5px}
 
   .tabbar{
-    position:fixed; bottom:0; left:0; right:0; z-index:5;
+    flex-shrink:0;
     display:grid; grid-template-columns:repeat(3,1fr);
-    max-width:480px; margin:0 auto;
     background:var(--surface); border-top:1px solid var(--line);
     padding:6px 8px calc(6px + env(safe-area-inset-bottom));
   }
@@ -167,23 +169,36 @@
 
 <script id="calc">
 // Pure money math. Kept dependency-free and DOM-free so it can be tested in Node.
-// Model (matches the Money Manager spreadsheet):
-//   income  -> savingsRate% owed to savings, goal% to each goal, remainder is spending
+// Model (evolved from the Money Manager spreadsheet):
+//   income  -> savings% owed to savings, goal% to each goal, remainder is spending;
+//              both percents are date-effective PERIODS: [{percent, startDate}], where
+//              the period with the latest startDate <= the income's date applies
+//              (startDate null = from the beginning; no applicable period = 0%)
 //   donation (gift received) -> 100% spending money
 //   expense -> from spending, or from a goal's balance when tagged with goalId
 //   savings -> money actually moved to the savings account
-// ponytail: savingsRate applies retroactively to all income, exactly like the
-// spreadsheet's single-cell rate. Goal percents only apply to income dated on/after
-// the goal's startDate so a new goal doesn't grab a share of old income.
-function computeTotals(data){
+function sortPeriods(ps){
+  return ps.slice().sort((a,b)=>((a.startDate||'')<(b.startDate||''))?-1:1);
+}
+function pctAt(sortedPeriods,date){
+  let pct=0;
+  for(const p of sortedPeriods) if(p.startDate==null||date>=p.startDate) pct=p.percent;
+  return pct;
+}
+function computeTotals(data,today){
+  const rates=sortPeriods(data.rates);
+  const goalPeriods=data.goals.map(g=>sortPeriods(g.periods));
   let income=0, expenses=0, donations=0, savingsMoved=0, spendingExpenses=0;
+  let saveShare=0, spendShare=0;
   const alloc={}, spent={};
   for(const g of data.goals){ alloc[g.id]=0; spent[g.id]=0; }
   for(const e of data.entries){
     const a=e.amount;
     if(e.type==='income'){
       income+=a;
-      for(const g of data.goals) if(!g.startDate || e.date>=g.startDate) alloc[g.id]+=a*g.percent;
+      const r=pctAt(rates,e.date);
+      saveShare+=a*r; spendShare+=a*(1-r);
+      data.goals.forEach((g,i)=>{ alloc[g.id]+=a*pctAt(goalPeriods[i],e.date); });
     }else if(e.type==='donation'){ donations+=a; }
     else if(e.type==='savings'){ savingsMoved+=a; }
     else if(e.type==='expense'){
@@ -193,14 +208,17 @@ function computeTotals(data){
     }
   }
   let goalAllocTotal=0; for(const id in alloc) goalAllocTotal+=alloc[id];
+  const now=today||'9999-12-31';
   return {
     income, expenses, donations, savingsMoved,
-    spendingLeft: donations + income*(1-data.savingsRate) - goalAllocTotal - spendingExpenses,
-    savingsToTransfer: income*data.savingsRate - savingsMoved,
-    goals: data.goals.map(g=>({ ...g, allocated:alloc[g.id], spent:spent[g.id], balance:alloc[g.id]-spent[g.id] }))
+    currentRate: pctAt(rates,now),
+    spendingLeft: donations + spendShare - goalAllocTotal - spendingExpenses,
+    savingsToTransfer: saveShare - savingsMoved,
+    goals: data.goals.map((g,i)=>({ ...g, currentPercent:pctAt(goalPeriods[i],now),
+      allocated:alloc[g.id], spent:spent[g.id], balance:alloc[g.id]-spent[g.id] }))
   };
 }
-if(typeof module!=='undefined') module.exports={computeTotals};
+if(typeof module!=='undefined') module.exports={computeTotals,pctAt,sortPeriods};
 </script>
 
 <script>
@@ -208,7 +226,7 @@ if(typeof module!=='undefined') module.exports={computeTotals};
 /* ---------- storage ---------- */
 const KEY='money-manager-v1';
 const SEED={
-  savingsRate:0.4,
+  rates:[{percent:0.4,startDate:null}],
   goals:[],
   entries:[],
 };
@@ -220,10 +238,19 @@ let historyFilter='month'; // 'month' | 'all'
 let addType='expense';
 
 let storageOk=true;
+// upgrade pre-period saves/exports: scalar savingsRate -> rates[], goal.percent -> periods[]
+function migrate(d){
+  if(!Array.isArray(d.rates)) d.rates=[{percent:(typeof d.savingsRate==='number'?d.savingsRate:0.4),startDate:null}];
+  delete d.savingsRate;
+  for(const g of d.goals||[]){
+    if(!Array.isArray(g.periods)){ g.periods=[{percent:g.percent||0,startDate:g.startDate||null}]; delete g.percent; delete g.startDate; }
+  }
+  return d;
+}
 function loadData(){
   try{
     const raw=localStorage.getItem(KEY);
-    if(raw) return JSON.parse(raw);
+    if(raw) return migrate(JSON.parse(raw));
   }catch(err){ storageOk=false; }
   return JSON.parse(JSON.stringify(SEED));
 }
@@ -258,7 +285,7 @@ const sign=t=>(t==='income'||t==='donation')?'+':'−';
 /* ---------- render ---------- */
 function render(){
   document.querySelectorAll('.tabbar button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===tab)));
-  const t=computeTotals(data);
+  const t=computeTotals(data,todayStr());
   $('#view').innerHTML = (tab==='home'?homeView(t):tab==='history'?historyView():settingsView(t));
   if(tab==='home') wireAddForm();
 }
@@ -274,7 +301,7 @@ function homeView(t){
       <div class="row">
         <div class="grow">
           <div style="font-weight:600">${esc(g.name)}</div>
-          <div class="note">${Math.round(g.percent*100)}% of income${g.target?` · goal ${fmt(g.target)}`:''}</div>
+          <div class="note">${+(g.currentPercent*100).toFixed(1)}% of income${g.target?` · goal ${fmt(g.target)}`:''}</div>
         </div>
         <div class="amt money" style="font-weight:700">${fmt(g.balance)}</div>
       </div>
@@ -350,14 +377,21 @@ function historyView(){
 }
 
 function settingsView(t){
-  const goalPct=data.goals.reduce((s,g)=>s+g.percent,0);
-  const spendPct=1-data.savingsRate-goalPct;
+  const rate=t.currentRate;
+  const goalPct=t.goals.reduce((s,g)=>s+g.currentPercent,0);
+  const spendPct=1-rate-goalPct;
   const over=spendPct<-0.0001;
-  const goalRows=data.goals.map(g=>`
+  const rates=sortPeriods(data.rates);
+  const rateRows=rates.map(p=>`
+    <div class="row" style="padding:5px 0">
+      <div class="grow money">${+(p.percent*100).toFixed(1)}% <span class="note">from ${p.startDate?niceDate(p.startDate):'the start'}</span></div>
+      ${rates.length>1?`<button class="small" onclick="removeRate('${p.startDate||''}')" aria-label="Remove rate period">✕</button>`:''}
+    </div>`).join('');
+  const goalRows=data.goals.map((g,i)=>`
     <div class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
       <div class="grow">
         <div style="font-weight:600">${esc(g.name)}</div>
-        <div class="note">${Math.round(g.percent*100)}% of income${g.target?` · goal ${fmt(g.target)}`:''}</div>
+        <div class="note">${+(t.goals[i].currentPercent*100).toFixed(1)}% of income${g.target?` · goal ${fmt(g.target)}`:''}</div>
       </div>
       <button class="small" onclick="openGoal('${g.id}')">Edit</button>
     </div>`).join('');
@@ -365,19 +399,20 @@ function settingsView(t){
     ${storageWarning()}
     <div class="card stack">
       <h2>Income split</h2>
-      <div class="field"><span class="label">Savings rate (%)</span>
-        <input id="s-rate" type="number" inputmode="decimal" min="0" max="100" step="1" value="${+(data.savingsRate*100).toFixed(2)}" onchange="setRate(this.value)"></div>
-      <div class="split" role="img" aria-label="Savings ${Math.round(data.savingsRate*100)}%, goals ${Math.round(goalPct*100)}%, spending ${Math.round(Math.max(0,spendPct)*100)}%">
-        <div class="s-sav" style="width:${data.savingsRate*100}%"></div>
+      <div class="label">Savings rate history</div>
+      <div>${rateRows}</div>
+      <button onclick="openRate()">Change savings rate</button>
+      <div class="split" role="img" aria-label="Savings ${Math.round(rate*100)}%, goals ${Math.round(goalPct*100)}%, spending ${Math.round(Math.max(0,spendPct)*100)}%">
+        <div class="s-sav" style="width:${rate*100}%"></div>
         <div class="s-goal" style="width:${goalPct*100}%"></div>
         <div class="s-spend" style="width:${Math.max(0,spendPct)*100}%"></div>
       </div>
       <div class="legend">
-        <span><i style="background:var(--sav)"></i>Savings ${Math.round(data.savingsRate*100)}%</span>
+        <span><i style="background:var(--sav)"></i>Savings ${Math.round(rate*100)}%</span>
         <span><i style="background:var(--don)"></i>Goals ${Math.round(goalPct*100)}%</span>
         <span><i style="background:var(--accent)"></i>Spending ${Math.round(Math.max(0,spendPct)*100)}%</span>
       </div>
-      ${over?'<div class="warn">Savings rate plus goal percents is over 100% — nothing is left for spending.</div>':''}
+      ${over?'<div class="warn">Today’s savings rate plus goal percents is over 100% — nothing is left for spending.</div>':''}
     </div>
     <div class="card stack">
       <h2>Savings goals</h2>
@@ -418,7 +453,7 @@ function addEntry(){
   save();
 }
 function logTransfer(){
-  const t=computeTotals(data);
+  const t=computeTotals(data,todayStr());
   const amount=Math.round(t.savingsToTransfer*100)/100;
   if(amount<=0) return;
   data.entries.push({id:uid(),date:todayStr(),reason:'Transfer to savings',type:'savings',amount});
@@ -481,17 +516,26 @@ function deleteEntry(btn,id){
 
 function openGoal(id){
   const g=id?data.goals.find(x=>x.id===id):null;
+  const cur=g?pctAt(sortPeriods(g.periods),todayStr()):0.1;
+  const periodRows=g?sortPeriods(g.periods).map(p=>`
+    <div class="row" style="padding:4px 0">
+      <div class="grow note money">${+(p.percent*100).toFixed(1)}% from ${p.startDate?niceDate(p.startDate):'the start'}</div>
+      ${g.periods.length>1?`<button class="small" onclick="removeGoalPeriod('${g.id}','${p.startDate||''}')" aria-label="Remove percent period">✕</button>`:''}
+    </div>`).join(''):'';
   openSheet(`<div class="stack">
     <h2>${g?'Edit goal':'New goal'}</h2>
     <div class="field"><span class="label">Name</span>
       <input id="g-name" type="text" placeholder="e.g. New golf clubs" value="${g?esc(g.name):''}"></div>
     <div class="row">
       <div class="field grow"><span class="label">% of income</span>
-        <input id="g-percent" type="number" inputmode="decimal" min="0" max="100" step="1" value="${g?+(g.percent*100).toFixed(2):10}"></div>
-      <div class="field grow"><span class="label">Target price (optional)</span>
-        <input id="g-target" type="number" inputmode="decimal" min="0" step="0.01" value="${g&&g.target?g.target:''}"></div>
+        <input id="g-percent" type="number" inputmode="decimal" min="0" max="100" step="1" value="${+(cur*100).toFixed(1)}"></div>
+      <div class="field grow"><span class="label">Starting from</span>
+        <input id="g-from" type="date" value="${todayStr()}"></div>
     </div>
-    <div class="note">Only income from today forward feeds this goal. Deleting a goal returns its balance to spending money.</div>
+    <div class="field"><span class="label">Target price (optional)</span>
+      <input id="g-target" type="number" inputmode="decimal" min="0" step="0.01" value="${g&&g.target?g.target:''}"></div>
+    ${periodRows?`<div><div class="label">Percent history</div>${periodRows}</div>`:''}
+    <div class="note">The percent applies to income on or after its start date; earlier income keeps the earlier percent. Deleting a goal returns its balance to spending money.</div>
     <div class="row">
       ${g?`<button class="danger" onclick="deleteGoal(this,'${g.id}')">Delete</button>`:''}
       <button class="grow" onclick="closeSheet()">Cancel</button>
@@ -502,29 +546,65 @@ function openGoal(id){
 function saveGoal(id){
   const name=$('#g-name').value.trim();
   const percent=parseFloat($('#g-percent').value)/100;
+  const from=$('#g-from').value||todayStr();
   const target=parseFloat($('#g-target').value);
   if(!name){ $('#g-name').focus(); return; }
-  if(!(percent>=0)){ $('#g-percent').focus(); return; }
+  if(!(percent>=0&&percent<=1)){ $('#g-percent').focus(); return; }
   if(id){
     const g=data.goals.find(x=>x.id===id);
-    g.name=name; g.percent=percent;
+    g.name=name;
     if(target>0) g.target=target; else delete g.target;
+    // only add a period when the percent actually changes at that date
+    if(Math.abs(percent-pctAt(sortPeriods(g.periods),from))>1e-9){
+      g.periods=g.periods.filter(p=>(p.startDate||'')!==from);
+      g.periods.push({percent,startDate:from});
+    }
   }else{
-    const g={id:uid(),name,percent,startDate:todayStr()};
+    const g={id:uid(),name,periods:[{percent,startDate:from}]};
     if(target>0) g.target=target;
     data.goals.push(g);
   }
   closeSheet(); save();
+}
+function removeGoalPeriod(gid,key){
+  const g=data.goals.find(x=>x.id===gid); if(!g) return;
+  g.periods=g.periods.filter(p=>(p.startDate||'')!==key);
+  save(); openGoal(gid); // keep the sheet open with the updated history
 }
 function deleteGoal(btn,id){
   armDelete(btn,()=>{ data.goals=data.goals.filter(x=>x.id!==id); closeSheet(); save(); });
 }
 
 /* ---------- settings actions ---------- */
-function setRate(v){
-  const r=parseFloat(v)/100;
-  if(r>=0&&r<=1){ data.savingsRate=r; save(); }
-  else render();
+function openRate(){
+  const cur=pctAt(sortPeriods(data.rates),todayStr());
+  openSheet(`<div class="stack">
+    <h2>Change savings rate</h2>
+    <div class="row">
+      <div class="field grow"><span class="label">New rate (%)</span>
+        <input id="r-pct" type="number" inputmode="decimal" min="0" max="100" step="1" value="${+(cur*100).toFixed(1)}"></div>
+      <div class="field grow"><span class="label">Starting from</span>
+        <input id="r-date" type="date" value="${todayStr()}"></div>
+    </div>
+    <div class="note">Applies to income on or after this date. Earlier income keeps the old rate — this date is where the old rate ends.</div>
+    <div class="row">
+      <button class="grow" onclick="closeSheet()">Cancel</button>
+      <button class="primary grow" onclick="saveRate()">Save</button>
+    </div>
+  </div>`);
+}
+function saveRate(){
+  const pct=parseFloat($('#r-pct').value)/100;
+  const date=$('#r-date').value;
+  if(!(pct>=0&&pct<=1)){ $('#r-pct').focus(); return; }
+  if(!date){ $('#r-date').focus(); return; }
+  data.rates=data.rates.filter(p=>p.startDate!==date); // one period per start date
+  data.rates.push({percent:pct,startDate:date});
+  closeSheet(); save();
+}
+function removeRate(key){
+  data.rates=data.rates.filter(p=>(p.startDate||'')!==key);
+  save();
 }
 async function exportData(btn){
   const text=JSON.stringify(data,null,1);
@@ -549,8 +629,8 @@ function doImport(){
   let d;
   try{ d=JSON.parse($('#imp').value); }
   catch(err){ fail('That isn’t valid data — paste the exact text from Copy data.'); return; }
-  if(typeof d.savingsRate!=='number'||!Array.isArray(d.entries)||!Array.isArray(d.goals)){ fail('That isn’t a Money Manager export.'); return; }
-  data=d;
+  if(!Array.isArray(d.entries)||!Array.isArray(d.goals)||(typeof d.savingsRate!=='number'&&!Array.isArray(d.rates))){ fail('That isn’t a Money Manager export.'); return; }
+  data=migrate(d);
   closeSheet(); save();
 }
 
